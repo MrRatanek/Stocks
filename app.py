@@ -55,14 +55,32 @@ DEFAULT_CONFIG = {
     "default_ticker": "AAPL",
     "use_monte_carlo": False,
     "num_simulations": 5000,
-    "max_growth": 0.20,
-    "max_stage1_growth": 0.20,
-    "min_growth": 0.01,
+    # Stage-1 growth band. The 2-stage model fades growth toward the terminal
+    # rate, so a high near-term growth (35%) for a genuine hyper-grower is fine
+    # and a structurally declining business is allowed a negative seed; only
+    # the raw candidate inputs are clamped to a wide sane band.
+    "max_growth": 0.40,
+    "max_stage1_growth": 0.35,
+    "min_growth": -0.10,
     "wacc_min": 0.045,
     "wacc_max": 0.15,
-    "equity_risk_premium": 0.05,
-    "default_base": "ocf",
+    "equity_risk_premium": 0.055,
+    "use_implied_erp": True,        # back ERP out of the market earnings yield
+    # Base cash flow for the FCFE model. 'fcf' = 3-yr-avg Free Cash Flow to
+    # Equity (OCF + capex), the input consistent with discounting at the cost
+    # of equity. 'ocf' (the old default) ignored capex and overstated
+    # capital-intensive firms.
+    "default_base": "fcf",
+    "deduct_sbc": True,             # treat stock-based comp as a real cash cost
+    "use_ttm": True,                # build a trailing-twelve-month base
     "add_net_cash": True,
+    # Headline blend weights. The analyst leg is a 12-month *price target*
+    # (biased/herding), so it carries less weight than the intrinsic value.
+    "blend_weights": {
+        "intrinsic": 0.50,
+        "analyst": 0.25,
+        "multiples": 0.25
+    },
     "confidence_weights": {
         "mos": 0.35,
         "analyst": 0.20,
@@ -174,6 +192,68 @@ def normalized_fcf_per_share(cashflow, shares, years=3):
         return 0.0, 0
     return (float(np.mean(fcfs)) / shares), len(fcfs)
 
+def sbc_per_share(cashflow, shares, years=3):
+    """Average stock-based compensation per share over the last `years`.
+
+    SBC is added back in operating cash flow because it's non-cash, but it's a
+    very real economic cost (it dilutes shareholders). Cash-flow-based bases
+    (ocf/fcf) therefore overstate distributable cash unless SBC is netted out,
+    which matters a lot for SBC-heavy tech. Returns 0 when unavailable."""
+    if cashflow is None or cashflow.empty or not shares:
+        return 0.0
+    row = None
+    for name in ['Stock Based Compensation', 'StockBasedCompensation',
+                 'Stock Based Compensation Expense']:
+        if name in cashflow.index:
+            row = cashflow.loc[name]
+            break
+    if row is None:
+        return 0.0
+    vals = [safe_scalar(row.iloc[i]) for i in range(min(years, len(cashflow.columns)))]
+    vals = [v for v in vals if v and v > 0]
+    if not vals:
+        return 0.0
+    return float(np.mean(vals)) / shares
+
+# ---------- TTM (TRAILING-TWELVE-MONTH) HELPERS ----------
+def ttm_value(quarterly_df, possible_names, n=4):
+    """Sum the most recent `n` quarters of a flow line (revenue, OCF, capex,
+    net income, SBC) to build a trailing-twelve-month figure. Returns None when
+    fewer than `n` quarters are available (so callers fall back to annual)."""
+    if quarterly_df is None or getattr(quarterly_df, "empty", True):
+        return None
+    row = None
+    for name in possible_names:
+        if name in quarterly_df.index:
+            row = quarterly_df.loc[name]
+            break
+    if row is None:
+        return None
+    if len(quarterly_df.columns) < n:
+        return None
+    vals = [safe_scalar(row.iloc[i]) for i in range(n)]
+    if all(v == 0 for v in vals):
+        return None
+    return float(np.sum(vals))
+
+def loglinear_cagr(values_newest_first, min_n=3):
+    """Growth rate from a least-squares fit of ln(value) vs time — far more
+    robust to a single anomalous start/end year than endpoint-to-endpoint CAGR.
+
+    `values_newest_first` is ordered most-recent-first (yfinance convention).
+    Returns the annualized growth (slope) or None when there aren't enough
+    positive points to fit."""
+    vals = [v for v in values_newest_first if v and v > 0]
+    if len(vals) < min_n:
+        return None
+    y = np.log(np.array(list(reversed(vals)), dtype=float))  # oldest -> newest
+    x = np.arange(len(y), dtype=float)
+    try:
+        slope = float(np.polyfit(x, y, 1)[0])
+    except Exception:
+        return None
+    return math.exp(slope) - 1.0
+
 # ---------- RISK FREE RATE ----------
 @lru_cache(maxsize=1)
 def get_risk_free_rate():
@@ -184,9 +264,30 @@ def get_risk_free_rate():
         return 0.042
 
 # ---------- MARKET RISK PREMIUM ----------
+@lru_cache(maxsize=1)
+def implied_equity_risk_premium(fallback=0.055):
+    """Forward-looking ERP from the market earnings yield minus the risk-free
+    rate (the simplest implied-ERP / "Fed-model" gap). The static 5.5% historical
+    average ignores where valuations and rates actually are today; this moves
+    with the cycle. Bounded to a sane [3.5%, 7%] band, with the historical
+    average as a fallback when the S&P trailing P/E isn't available."""
+    try:
+        pe = safe_scalar(yf.Ticker("^GSPC").info.get("trailingPE"), 0.0)
+        if pe <= 0:
+            pe = safe_scalar(yf.Ticker("SPY").info.get("trailingPE"), 0.0)
+        if pe > 0:
+            earnings_yield = 1.0 / pe
+            erp = earnings_yield - get_risk_free_rate()
+            return float(min(0.07, max(0.035, erp)))
+    except Exception:
+        pass
+    return fallback
+
 def get_market_risk_premium():
-    # Using historical average 5-6% for US market
-    return 0.055
+    cfg = load_config()
+    if cfg.get("use_implied_erp", True):
+        return implied_equity_risk_premium(cfg.get("equity_risk_premium", 0.055))
+    return cfg.get("equity_risk_premium", 0.055)
 
 # ---------- CURRENCY NORMALIZATION ----------
 # Some venues quote prices in a *minor* unit (1/100 of the major currency) while
@@ -236,10 +337,25 @@ def convert_currency(value, from_ccy, to_ccy):
     return value / from_div * rate * to_mult
 
 # ---------- SMART GROWTH ESTIMATION ----------
+# Historical trends are estimated with a log-linear regression (see
+# `loglinear_cagr`) rather than endpoint-to-endpoint CAGR, and *negative* growth
+# is allowed through so structurally declining businesses aren't silently reset
+# to a positive default. Raw candidates are clamped to a wide sane band; the
+# 2-stage DCF then fades whatever seed we pick toward the terminal rate.
+GROWTH_CAND_LO = -0.30
+
 def estimate_growth(ticker, financials, cashflow, info, shares):
     cfg = load_config()
+    hi = cfg['max_growth']
     growth_candidates = []
     sources = []
+
+    def _accept(val, label):
+        if val is None:
+            return
+        if GROWTH_CAND_LO <= val <= hi:
+            growth_candidates.append(float(val))
+            sources.append(label)
 
     # 1) Analyst long-term growth (earnings_estimate)
     try:
@@ -248,25 +364,18 @@ def estimate_growth(ticker, financials, cashflow, info, shares):
             val = safe_scalar(est.loc['avg'].iloc[0])
             if val > 1:
                 val /= 100
-            if cfg['min_growth'] <= val <= cfg['max_growth']:
-                growth_candidates.append(val)
-                sources.append("Analyst LT growth")
+            _accept(val, "Analyst LT growth")
     except Exception:
         pass
 
-    # 2) Historical revenue CAGR (last 5 years)
+    # 2) Historical revenue growth (log-linear regression, last 5 years)
     try:
         revenue_vals = []
         if 'Total Revenue' in financials.index:
             for i in range(min(5, len(financials.columns))):
                 rev = safe_scalar(financials.loc['Total Revenue'].iloc[i])
-                if rev > 0:
-                    revenue_vals.append(rev)
-        if len(revenue_vals) >= 3:
-            cagr = (revenue_vals[0] / revenue_vals[-1]) ** (1/(len(revenue_vals)-1)) - 1
-            if cfg['min_growth'] <= cagr <= cfg['max_growth']:
-                growth_candidates.append(cagr)
-                sources.append("Historical revenue CAGR")
+                revenue_vals.append(rev)
+        _accept(loglinear_cagr(revenue_vals), "Historical revenue growth")
     except Exception:
         pass
 
@@ -279,30 +388,25 @@ def estimate_growth(ticker, financials, cashflow, info, shares):
             dividends = find_row(cashflow, ['Dividends Paid', 'Common Stock Dividends'], 0.0)
             payout = dividends / net_income if net_income != 0 else 0
             sustainable = roe * (1 - payout)
-            if cfg['min_growth'] <= sustainable <= cfg['max_growth']:
-                growth_candidates.append(sustainable)
-                sources.append("Sustainable (ROE×retention)")
+            _accept(sustainable, "Sustainable (ROE×retention)")
     except Exception:
         pass
 
-    # 4) Historical FCF/share growth (last 5 years)
+    # 4) Historical FCF growth (log-linear regression, last 5 years)
     try:
         fcf_vals = []
         for i in range(min(5, len(cashflow.columns))):
             ocf = safe_scalar(cashflow.loc['Operating Cash Flow'].iloc[i]) if 'Operating Cash Flow' in cashflow.index else 0
             capex = safe_scalar(cashflow.loc['Capital Expenditure'].iloc[i]) if 'Capital Expenditure' in cashflow.index else 0
             fcf_vals.append(ocf + capex)
-        if len(fcf_vals) >= 3 and fcf_vals[-1] != 0:
-            cagr = (fcf_vals[0] / fcf_vals[-1]) ** (1/(len(fcf_vals)-1)) - 1
-            if cfg['min_growth'] <= cagr <= cfg['max_growth']:
-                growth_candidates.append(cagr)
-                sources.append("Historical FCF CAGR")
+        _accept(loglinear_cagr(fcf_vals), "Historical FCF growth")
     except Exception:
         pass
 
-    # Choose the best (median of candidates, or default 8%)
+    # Median of candidates (robust to one outlier source). Only fall back to a
+    # sector-average default when we have *no* usable signal at all.
     if growth_candidates:
-        growth = np.median(growth_candidates)
+        growth = float(np.median(growth_candidates))
         console.print(f"[dim]✓ Growth: {growth:.1%} ({', '.join(sources[:2])})[/dim]")
     else:
         growth = 0.08
@@ -310,9 +414,13 @@ def estimate_growth(ticker, financials, cashflow, info, shares):
     return growth
 
 # ---------- COUNTRY RISK PREMIUM ----------
-# Damodaran-style equity country-risk premiums (approximate, mid-2024; refresh
-# periodically). Developed markets ≈ 0; emerging markets carry a premium for
-# sovereign/FX risk. Keyed on yfinance's info['country'] (HQ country).
+# Damodaran-style equity country-risk premiums. Developed markets ≈ 0; emerging
+# markets carry a premium for sovereign/FX risk. Keyed on yfinance's
+# info['country'] (HQ country).
+#
+# ⚠️ STATIC TABLE — refresh from Damodaran's annual "Country Risk Premiums"
+# dataset (https://pages.stern.nyu.edu/~adamodar/) and bump the date below.
+COUNTRY_RISK_PREMIUM_AS_OF = "2024-07"   # last refreshed (YYYY-MM)
 COUNTRY_RISK_PREMIUM = {
     # developed (no premium)
     "United States": 0.0, "Canada": 0.0, "United Kingdom": 0.0, "Germany": 0.0,
@@ -339,13 +447,44 @@ def country_risk_premium(country):
     return COUNTRY_RISK_PREMIUM.get(country.strip(), 0.0)
 
 # ---------- COST OF EQUITY (CAPM) ----------
-def cost_of_equity(beta, rf, erp, crp=0.0):
-    """CAPM cost of equity with a Blume-adjusted, bounded beta (the discount
-    rate used by Simply-Wall-St-style FCFE models), plus an additive country
-    risk premium `crp` for sovereign/FX risk in emerging markets."""
-    adj_beta = 0.67 * beta + 0.33          # Blume adjustment toward the market
-    adj_beta = max(0.8, min(2.0, adj_beta))
-    return rf + adj_beta * erp + crp
+# Approximate sector (unlevered-ish) equity betas. yfinance's single regression
+# beta is noisy, so we shrink it toward the sector median ("bottom-up" beta)
+# before the Blume adjustment. Defensive sectors really do sit below 1.0, so the
+# old hard floor of 0.8 wrongly inflated their discount rate.
+SECTOR_BETA = {
+    "Technology": 1.20, "Communication Services": 1.05, "Healthcare": 0.90,
+    "Consumer Cyclical": 1.15, "Consumer Defensive": 0.65, "Industrials": 1.05,
+    "Energy": 1.10, "Basic Materials": 1.05, "Real Estate": 1.00,
+    "Utilities": 0.55, "Financial Services": 1.05,
+}
+
+def size_premium(market_cap):
+    """Small-cap size premium (additive to the cost of equity). Smaller, less
+    liquid companies have historically required a higher return; ignoring this
+    overvalues micro/small caps. Large caps get 0. `market_cap` in USD-ish."""
+    if not market_cap or market_cap <= 0:
+        return 0.0
+    if market_cap >= 10e9:        # large cap
+        return 0.0
+    if market_cap >= 2e9:         # mid cap
+        return 0.01
+    if market_cap >= 3e8:         # small cap
+        return 0.02
+    return 0.03                   # micro cap
+
+def cost_of_equity(beta, rf, erp, crp=0.0, sector=None, market_cap=None):
+    """CAPM cost of equity with a sector-shrunk, Blume-adjusted beta, an additive
+    country risk premium `crp` for sovereign/FX risk, and a small-cap size
+    premium. Bottom-up beta = shrink the noisy regression beta halfway toward the
+    sector median before adjusting."""
+    sector_b = SECTOR_BETA.get(sector)
+    if sector_b is not None and beta and beta > 0:
+        beta = 0.5 * beta + 0.5 * sector_b     # bottom-up shrinkage (denoise)
+    elif sector_b is not None:
+        beta = sector_b
+    adj_beta = 0.67 * beta + 0.33              # Blume adjustment toward the market
+    adj_beta = max(0.6, min(2.0, adj_beta))    # allow genuine low-beta defensives
+    return rf + adj_beta * erp + crp + size_premium(market_cap)
 
 # ---------- LONG-RUN (TERMINAL) GROWTH ----------
 @lru_cache(maxsize=1)
@@ -380,9 +519,21 @@ def analyst_growth_rate(ticker, fallback):
     return fallback
 
 # ---------- 2-STAGE FCFE DCF (Simply Wall St style) ----------
-def fcfe_two_stage_parts(base_fcfe, g_start, r, g_term, years=10):
+# Terminal growth is not free: to grow at g_term forever a firm must keep
+# reinvesting, so the perpetuity cash flow is reduced by a reinvestment rate
+# ≈ g_term / ROE. Omitting this (the old behaviour) systematically overstated
+# the terminal value — exactly the leg the engine already flags as fragile.
+TERMINAL_ROE_DEFAULT = 0.12
+
+def _terminal_reinvest_factor(g_term, terminal_roe):
+    roe = terminal_roe if (terminal_roe and terminal_roe > 0) else TERMINAL_ROE_DEFAULT
+    reinvest = g_term / roe if roe > g_term else 0.0
+    return max(0.0, min(0.9, 1.0 - reinvest))   # never wipe out the whole TV
+
+def fcfe_two_stage_parts(base_fcfe, g_start, r, g_term, years=10, terminal_roe=None):
     """Split the 2-stage FCFE value into (PV of explicit cash flows, PV of the
-    terminal value). Returns (0.0, 0.0) when the model is undefined."""
+    terminal value). The terminal cash flow is net of the reinvestment needed to
+    sustain perpetual growth. Returns (0.0, 0.0) when the model is undefined."""
     if base_fcfe <= 0 or r <= g_term:
         return 0.0, 0.0
     cfs = []
@@ -392,45 +543,73 @@ def fcfe_two_stage_parts(base_fcfe, g_start, r, g_term, years=10):
         tmp *= (1 + g)
         cfs.append(tmp)
     pv = sum(c / ((1 + r) ** i) for i, c in enumerate(cfs, 1))
-    tv = cfs[-1] * (1 + g_term) / (r - g_term)
+    terminal_cf = cfs[-1] * (1 + g_term) * _terminal_reinvest_factor(g_term, terminal_roe)
+    tv = terminal_cf / (r - g_term)
     tv_pv = tv / ((1 + r) ** years)
     return pv, tv_pv
 
-def fcfe_two_stage(base_fcfe, g_start, r, g_term, years=10):
+def fcfe_two_stage(base_fcfe, g_start, r, g_term, years=10, terminal_roe=None):
     """2-stage Free-Cash-Flow-to-Equity DCF.
 
     Projects `years` of levered FCF with the growth rate fading linearly from
     `g_start` to the long-run rate `g_term`, then a Gordon-Growth terminal
-    value, all discounted at the cost of equity `r`. Returns the equity value
-    in the same units as `base_fcfe` (per-share in, per-share out)."""
-    pv, tv_pv = fcfe_two_stage_parts(base_fcfe, g_start, r, g_term, years)
+    value (net of sustaining reinvestment), all discounted at the cost of equity
+    `r`. Returns the equity value in the same units as `base_fcfe`."""
+    pv, tv_pv = fcfe_two_stage_parts(base_fcfe, g_start, r, g_term, years, terminal_roe)
     return pv + tv_pv
 
-def normalized_cash_earnings_ps(cashflow, financials, shares, mode='auto'):
+def normalized_cash_earnings_ps(cashflow, financials, shares, mode='auto',
+                                q_cashflow=None, q_financials=None,
+                                deduct_sbc=True, use_ttm=True):
     """Per-share base cash flow that the FCFE model grows from. `mode` selects
     how aggressively to treat reinvestment:
 
-    - 'ni'   : latest net income (most conservative — assumes today's heavy
-               capex persists, so reported FCF stays depressed).
-    - 'fcf'  : 3-yr average free cash flow (OCF + capex).
-    - 'ocf'  : latest operating cash flow (most Simply-Wall-St-like — treats
-               elevated capex as discretionary growth investment that the
-               analysts SWS relies on expect to normalize).
-    - 'auto' : the greater of 3-yr-avg FCF and net income (default; balanced).
-    """
+    - 'ni'   : net income (most conservative — assumes today's heavy capex
+               persists, so reported FCF stays depressed).
+    - 'fcf'  : Free Cash Flow to Equity (OCF + capex). The base consistent with
+               discounting at the cost of equity, and the new default.
+    - 'ocf'  : operating cash flow (treats elevated capex as discretionary
+               growth investment expected to normalize).
+    - 'auto' : the greater of FCF and net income (balanced).
+
+    When quarterly statements are supplied and `use_ttm` is set, the latest
+    figure is a trailing-twelve-month sum (fresher than the last annual report)
+    blended 50/50 with the 3-yr average for smoothing. For the cash-flow bases
+    (fcf/ocf/auto) stock-based comp is netted out when `deduct_sbc` is set —
+    SBC is a real, dilutive cost that OCF adds back as non-cash."""
     nfcf, _ = normalized_fcf_per_share(cashflow, shares, years=3)
     ni_ps = find_row(financials, ['Net Income', 'Net Income Continuous Operations'], 0.0) / shares
     ocf_ps = find_row(cashflow, ['Operating Cash Flow', 'Total Cash From Operating Activities'], 0.0) / shares
+
+    # ----- TTM freshness overlay -----
+    if use_ttm and shares:
+        ttm_ocf = ttm_value(q_cashflow, ['Operating Cash Flow', 'Total Cash From Operating Activities'])
+        ttm_capex = ttm_value(q_cashflow, ['Capital Expenditure', 'Capital Expenditures'])
+        ttm_ni = ttm_value(q_financials, ['Net Income', 'Net Income Continuous Operations'])
+        if ttm_ocf is not None:
+            ttm_ocf_ps = ttm_ocf / shares
+            ocf_ps = ttm_ocf_ps if ocf_ps == 0 else 0.5 * ocf_ps + 0.5 * ttm_ocf_ps
+            if ttm_capex is not None:
+                ttm_fcf_ps = (ttm_ocf + ttm_capex) / shares
+                nfcf = ttm_fcf_ps if nfcf == 0 else 0.5 * nfcf + 0.5 * ttm_fcf_ps
+        if ttm_ni is not None:
+            ttm_ni_ps = ttm_ni / shares
+            ni_ps = ttm_ni_ps if ni_ps == 0 else 0.5 * ni_ps + 0.5 * ttm_ni_ps
+
+    # ----- SBC drag (cash-flow bases only; NI already expenses it) -----
+    sbc_ps = sbc_per_share(cashflow, shares, years=3) if deduct_sbc else 0.0
+
     if mode == 'ni':
         return ni_ps
     if mode == 'fcf':
-        return nfcf
+        return nfcf - sbc_ps
     if mode == 'ocf':
-        return ocf_ps if ocf_ps > 0 else (nfcf or ni_ps)
-    candidates = [x for x in (nfcf, ni_ps) if x and x > 0]
+        base = ocf_ps - sbc_ps
+        return base if base > 0 else ((nfcf - sbc_ps) or ni_ps)
+    candidates = [x for x in (nfcf - sbc_ps, ni_ps) if x and x > 0]
     if candidates:
         return max(candidates)
-    return nfcf if nfcf else ni_ps
+    return (nfcf - sbc_ps) if nfcf else ni_ps
 
 # ---------- REVENUE → MARGIN MODEL (pre-profit companies) ----------
 # Mature, steady-state net margin and exit P/E by sector. Pre-profit growth
@@ -542,7 +721,9 @@ def residual_income_value(bv0, roe0, r, g_term, payout, years=12,
     `g_term`. Returns (value, terminal_pct) or (None, None) on unusable inputs."""
     if not bv0 or bv0 <= 0 or roe0 is None or r <= g_term:
         return None, None
-    roe_term = max(r + 0.01, min(roe0, roe_sustainable))
+    # No longer floored at r+0.01: roe_term can sit below the cost of equity, so
+    # a chronically value-destroying bank (ROE<r) values below book (P/B<1).
+    roe_term = max(0.0, min(roe0, roe_sustainable))
     retention = max(0.0, min(1.0, 1.0 - (payout or 0.0)))
     bv = bv0
     pv_ri = 0.0
@@ -551,7 +732,8 @@ def residual_income_value(bv0, roe0, r, g_term, payout, years=12,
         pv_ri += ((roe_t - r) * bv) / ((1 + r) ** t)
         bv = bv * (1 + roe_t * retention)
     ri_term = (roe_term - r) * bv
-    tv_pv = (ri_term * (1 + g_term) / (r - g_term)) / ((1 + r) ** years) if ri_term > 0 else 0.0
+    # Terminal RI may be negative (value destruction) — don't floor it at 0.
+    tv_pv = (ri_term * (1 + g_term) / (r - g_term)) / ((1 + r) ** years)
     total = bv0 + pv_ri + tv_pv
     if total <= 0:
         return None, None
@@ -571,10 +753,11 @@ def bank_inputs_usable(bv, roe, eps):
     return True
 
 # ---------- MULTIPLES CROSS-CHECK + BLENDED FAIR VALUE ----------
-# Peer-multiple P/E by sector — a sanity anchor for "what is the equity worth at
-# a normal earnings multiple?". Used to reconcile DCF extremes (fintech float
-# inflates FCFE; data glitches deflate it) against analyst targets via a
-# confidence-weighted blend, so no single bad input drives the headline.
+# Peer-multiple P/E by sector — a *fallback* anchor for "what is the equity
+# worth at a normal earnings multiple?". Live peer-median multiples (see
+# `get_peer_stats`) are preferred so the multiple actually reflects the
+# company's growth/profitability and the current rate environment; this static
+# table is only used when peer data can't be fetched.
 MULTIPLE_PE = {
     "Technology": 25.0, "Communication Services": 22.0, "Healthcare": 22.0,
     "Consumer Cyclical": 20.0, "Consumer Defensive": 20.0, "Industrials": 22.0,
@@ -583,19 +766,42 @@ MULTIPLE_PE = {
 }
 DEFAULT_PE = 20.0
 
-def multiples_fair_value(info, sector, fin_ccy, px_ccy):
-    """Peer-multiple equity value per share: normalized EPS × sector P/E,
-    converted to the price currency. EPS is reported in the statement currency.
-    Returns None when there's no positive earnings (e.g. pre-profit names)."""
+def multiples_fair_value(info, sector, fin_ccy, px_ccy, peer_stats=None, shares=None):
+    """Peer-multiple equity value per share, converted to the price currency.
+
+    Blends two legs when available:
+    - **P/E leg:** normalized EPS × (live peer-median P/E, else static sector P/E).
+    - **EV/EBITDA leg:** peer-median EV/EBITDA × EBITDA, less net debt, per share —
+      a capital-structure-aware cross-check the old code lacked.
+    Returns None for pre-profit names with no positive earnings/EBITDA."""
+    legs = []
+
+    # --- P/E leg ---
     eps_cands = [safe_scalar(info.get(k)) for k in ('forwardEps', 'trailingEps')]
     eps_cands = [e for e in eps_cands if e and e > 0]
-    if not eps_cands:
-        return None
-    norm_eps = float(np.median(eps_cands))
-    pe = MULTIPLE_PE.get(sector, DEFAULT_PE)
-    return convert_currency(norm_eps * pe, fin_ccy, px_ccy)
+    if eps_cands:
+        norm_eps = float(np.median(eps_cands))
+        pe = (peer_stats or {}).get('pe_median') or MULTIPLE_PE.get(sector, DEFAULT_PE)
+        legs.append(convert_currency(norm_eps * pe, fin_ccy, px_ccy))
 
-BLEND_BASE_W = {"intrinsic": 0.45, "analyst": 0.35, "multiples": 0.20}
+    # --- EV/EBITDA leg ---
+    ev_mult = (peer_stats or {}).get('ev_median')
+    ebitda = safe_scalar(info.get('ebitda'), 0.0)
+    if ev_mult and ebitda > 0 and shares:
+        ev = ev_mult * ebitda
+        net_debt = safe_scalar(info.get('totalDebt'), 0.0) - safe_scalar(info.get('totalCash'), 0.0)
+        equity_ps = (ev - net_debt) / shares
+        if equity_ps > 0:
+            legs.append(convert_currency(equity_ps, fin_ccy, px_ccy))
+
+    if not legs:
+        return None
+    return float(np.median(legs))
+
+def blend_base_weights():
+    """Headline blend weights, from config (analyst leg deliberately ≤ intrinsic
+    because it's a biased 12-month price target, not an intrinsic value)."""
+    return load_config().get("blend_weights", DEFAULT_CONFIG["blend_weights"])
 
 def data_confidence(info, intrinsic, multiples, analyst, tv_pct=None,
                     fx_applied=False, pre_profit=False):
@@ -639,7 +845,8 @@ def data_confidence(info, intrinsic, multiples, analyst, tv_pct=None,
             intrinsic_f *= 0.9
 
     factors = {"intrinsic": intrinsic_f, "analyst": analyst_f, "multiples": multiples_f}
-    overall = 100.0 * sum(BLEND_BASE_W[k] * factors[k] for k in factors)
+    bw = blend_base_weights()
+    overall = 100.0 * sum(bw[k] * factors[k] for k in factors)
     grade = ("A" if overall >= 80 else "B" if overall >= 65 else
              "C" if overall >= 50 else "D" if overall >= 35 else "E")
     return overall, grade, factors
@@ -651,8 +858,9 @@ def blended_fair_value(intrinsic, multiples, analyst, factors=None):
     thin analyst coverage, no clean EPS) fade out and can't drive the headline.
     Returns (blend, weights_dict)."""
     vals = {"intrinsic": intrinsic, "analyst": analyst, "multiples": multiples}
-    factors = factors or {k: 1.0 for k in BLEND_BASE_W}
-    weights = {k: BLEND_BASE_W[k] * factors.get(k, 1.0)
+    bw = blend_base_weights()
+    factors = factors or {k: 1.0 for k in bw}
+    weights = {k: bw[k] * factors.get(k, 1.0)
                for k, v in vals.items() if v and v > 0}
     tot = sum(weights.values())
     if tot <= 0:
@@ -662,7 +870,7 @@ def blended_fair_value(intrinsic, multiples, analyst, factors=None):
     return blend, weights
 
 # ---------- IMPLIED GROWTH (Reverse DCF) ----------
-def implied_growth(current_price, base_fcfe, r, g_term, max_growth=0.40):
+def implied_growth(current_price, base_fcfe, r, g_term, max_growth=0.40, terminal_roe=None):
     """Solve for the stage-1 growth rate that makes the FCFE DCF equal today's
     price (what the market is implicitly pricing in)."""
     if current_price <= 0 or base_fcfe <= 0:
@@ -670,7 +878,7 @@ def implied_growth(current_price, base_fcfe, r, g_term, max_growth=0.40):
     low, high = -0.20, max_growth
     for _ in range(40):
         mid = (low + high) / 2
-        val = fcfe_two_stage(base_fcfe, mid, r, g_term)
+        val = fcfe_two_stage(base_fcfe, mid, r, g_term, terminal_roe=terminal_roe)
         if val > current_price:
             high = mid
         else:
@@ -678,14 +886,15 @@ def implied_growth(current_price, base_fcfe, r, g_term, max_growth=0.40):
     return (low + high) / 2
 
 # ---------- MONTE CARLO DCF ----------
-def monte_carlo_dcf(base_fcfe, g_start, r, g_term, growth_std=0.03, r_std=0.01, n_sims=5000):
+def monte_carlo_dcf(base_fcfe, g_start, r, g_term, growth_std=0.03, r_std=0.01,
+                    n_sims=5000, terminal_roe=None):
     values = []
     growths = np.random.normal(g_start, growth_std, n_sims)
     rates = np.random.normal(r, r_std, n_sims)
     for g, rr in zip(growths, rates):
         g = max(-0.10, min(0.50, g))
         rr = max(g_term + 0.01, rr)
-        values.append(fcfe_two_stage(base_fcfe, g, rr, g_term))
+        values.append(fcfe_two_stage(base_fcfe, g, rr, g_term, terminal_roe=terminal_roe))
     return np.percentile(values, [5, 50, 95]), np.std(values)
 
 # ---------- ANALYST RATINGS ----------
@@ -737,40 +946,61 @@ def get_analyst_ratings(ticker):
     return (counts, info.get('targetMeanPrice'), info.get('targetMedianPrice'),
             info.get('targetHighPrice'), info.get('targetLowPrice'))
 
-# ---------- PEER PERCENTILE RANKING ----------
-def get_peer_percentiles(ticker_symbol, sector, current_pe, current_ev_ebitda):
-    # Simplified: use predefined sector peers
-    sector_peers = {
-        "Technology": ["AAPL", "MSFT", "GOOGL", "NVDA", "ADBE", "CRM", "ORCL", "IBM", "CSCO", "INTC"],
-        "Financial Services": ["JPM", "BAC", "WFC", "C", "GS", "MS", "V", "MA", "AXP", "BLK"],
-        "Healthcare": ["JNJ", "PFE", "MRK", "UNH", "ABBV", "LLY", "AMGN", "GILD", "BMY", "MDT"],
-        "Consumer Cyclical": ["AMZN", "TSLA", "HD", "MCD", "NKE", "SBUX", "TGT", "LOW", "BKNG", "EBAY"],
-        "Energy": ["XOM", "CVX", "COP", "EOG", "SLB", "PSX", "MPC", "VLO", "OXY", "HES"],
-        "Industrials": ["GE", "CAT", "HON", "UPS", "BA", "LMT", "RTX", "UNP", "DE", "MMM"],
-        "Real Estate": ["PLD", "AMT", "CCI", "EQIX", "SPG", "O", "DLR", "PSA", "WELL", "AVB"],
-        "Basic Materials": ["LIN", "APD", "DOW", "DD", "NEM", "FCX", "SHW", "ECL", "PPG", "ALB"],
-        "Communication Services": ["META", "GOOG", "NFLX", "DIS", "TMUS", "VZ", "T", "CMCSA", "CHTR", "ATVI"]
-    }
-    peers = sector_peers.get(sector, ["AAPL", "MSFT", "GOOGL"])
-    pe_vals = []
-    ev_vals = []
+# ---------- PEER MULTIPLES & PERCENTILE RANKING ----------
+# Refreshed sector peer baskets (removed acquired/renamed tickers such as ATVI
+# (acquired by MSFT) and the old FB ticker (now META)). Used both for live
+# peer-median multiples and percentile ranks.
+SECTOR_PEERS = {
+    "Technology": ["AAPL", "MSFT", "NVDA", "AVGO", "ADBE", "CRM", "ORCL", "AMD", "CSCO", "INTC"],
+    "Financial Services": ["JPM", "BAC", "WFC", "C", "GS", "MS", "V", "MA", "AXP", "BLK"],
+    "Healthcare": ["JNJ", "PFE", "MRK", "UNH", "ABBV", "LLY", "AMGN", "GILD", "BMY", "MDT"],
+    "Consumer Cyclical": ["AMZN", "TSLA", "HD", "MCD", "NKE", "SBUX", "TGT", "LOW", "BKNG", "EBAY"],
+    "Energy": ["XOM", "CVX", "COP", "EOG", "SLB", "PSX", "MPC", "VLO", "OXY", "HES"],
+    "Industrials": ["GE", "CAT", "HON", "UPS", "BA", "LMT", "RTX", "UNP", "DE", "MMM"],
+    "Real Estate": ["PLD", "AMT", "CCI", "EQIX", "SPG", "O", "DLR", "PSA", "WELL", "AVB"],
+    "Basic Materials": ["LIN", "APD", "DOW", "DD", "NEM", "FCX", "SHW", "ECL", "PPG", "ALB"],
+    "Communication Services": ["META", "GOOGL", "NFLX", "DIS", "TMUS", "VZ", "T", "CMCSA", "CHTR", "EA"],
+    "Consumer Defensive": ["PG", "KO", "PEP", "COST", "WMT", "MDLZ", "CL", "KMB", "GIS", "MO"],
+    "Utilities": ["NEE", "DUK", "SO", "D", "AEP", "EXC", "XEL", "ED", "WEC", "PEG"],
+}
+
+@lru_cache(maxsize=32)
+def get_peer_stats(ticker_symbol, sector):
+    """Fetch peer trailing P/E and EV/EBITDA once and return both the raw lists
+    and their medians, so the same data feeds the multiples valuation *and* the
+    percentile ranks (the old code fetched peers only for percentiles and threw
+    the levels away). Cached per (ticker, sector)."""
+    peers = SECTOR_PEERS.get(sector, ["AAPL", "MSFT", "GOOGL"])
+    pe_vals, ev_vals = [], []
     for p in peers:
-        if p == ticker_symbol.upper():
+        if p == (ticker_symbol or "").upper():
             continue
         try:
             pinfo = yf.Ticker(p).info
             pe = pinfo.get('trailingPE')
             ev = pinfo.get('enterpriseToEbitda')
             if pe and pe > 0:
-                pe_vals.append(pe)
+                pe_vals.append(float(pe))
             if ev and ev > 0:
-                ev_vals.append(ev)
+                ev_vals.append(float(ev))
         except Exception:
             pass
+    return {
+        "pe_vals": pe_vals,
+        "ev_vals": ev_vals,
+        "pe_median": float(np.median(pe_vals)) if pe_vals else None,
+        "ev_median": float(np.median(ev_vals)) if ev_vals else None,
+    }
+
+def get_peer_percentiles(peer_stats, current_pe, current_ev_ebitda):
+    """Percentile rank of the company's P/E and EV/EBITDA within its peer set
+    (lower multiple = cheaper = lower percentile)."""
+    pe_vals = peer_stats.get("pe_vals") or []
+    ev_vals = peer_stats.get("ev_vals") or []
     if not pe_vals:
         return 50, 50
     pe_percentile = sum(1 for x in pe_vals if x < current_pe) / len(pe_vals) * 100 if current_pe else 50
-    ev_percentile = sum(1 for x in ev_vals if x < current_ev_ebitda) / len(ev_vals) * 100 if current_ev_ebitda else 50
+    ev_percentile = sum(1 for x in ev_vals if x < current_ev_ebitda) / len(ev_vals) * 100 if (ev_vals and current_ev_ebitda) else 50
     return pe_percentile, ev_percentile
 
 # ---------- TECHNICAL INDICATORS ----------
@@ -876,6 +1106,54 @@ def compute_confidence(mos, analyst_counts, technical, extra):
     confidence = w['mos']*mos_norm + w['analyst']*analyst_norm + w['technical']*tech_norm + w['quality']*qual_norm
     return confidence * 100
 
+def _mos_norm(mos):
+    return max(0.0, min(1.0, (mos + 50) / 100))
+
+def _quality_norm(extra):
+    qual = 0.5
+    if extra:
+        eq = extra.get('earnings_quality')
+        if eq and eq > 0.8:
+            qual += 0.2
+        sg = extra.get('sustainable_growth')
+        if sg and sg > 0.05:
+            qual += 0.15
+        if extra.get('total_shareholder_yield', 0) > 3:
+            qual += 0.15
+    return min(1.0, qual)
+
+def compute_valuation_score(mos, extra):
+    """Fundamentals-only conviction (0..100): how cheap (margin of safety) and
+    how good the business is (earnings quality, sustainable growth, shareholder
+    yield). Deliberately ignores price action so a hot chart can't inflate it."""
+    return 100.0 * (0.65 * _mos_norm(mos) + 0.35 * _quality_norm(extra))
+
+def compute_timing_score(analyst_counts, technical):
+    """Timing/sentiment signal (0..100) from analyst tilt and technicals. High =
+    momentum favorable; it answers *when*, not *whether*, to buy — kept separate
+    from the valuation score so the two don't mask each other."""
+    total = sum(analyst_counts.values()) if analyst_counts else 0
+    if total > 0:
+        analyst_score = (analyst_counts['strong_buy']*1.0 + analyst_counts['buy']*0.7 +
+                         analyst_counts['hold']*0.3 - analyst_counts['sell']*0.5 -
+                         analyst_counts['strong_sell']*1.0) / total
+        analyst_norm = max(0.0, min(1.0, (analyst_score + 1) / 2))
+    else:
+        analyst_norm = 0.5
+    tech = 0.5
+    if technical:
+        rsi = technical.get('rsi', 50)
+        if 30 <= rsi <= 70:
+            tech += 0.2
+        elif rsi < 30:
+            tech += 0.1
+        if technical.get('macd_hist', 0) > 0:
+            tech += 0.15
+        if technical.get('rel_strength', 1) > 1:
+            tech += 0.15
+    tech_norm = min(1.0, tech)
+    return 100.0 * (0.5 * analyst_norm + 0.5 * tech_norm)
+
 # ---------- MAIN ANALYSIS (v12) ----------
 def analyze_ticker(ticker_symbol: str, use_cache: bool = True, base_mode: str = None):
     # base_mode None => use the configured default, but allow a sector-aware
@@ -893,11 +1171,31 @@ def analyze_ticker(ticker_symbol: str, use_cache: bool = True, base_mode: str = 
         financials = ticker.financials
         cashflow = ticker.cashflow
         balancesheet = ticker.balance_sheet
+        # Quarterly statements power the trailing-twelve-month (TTM) base, which
+        # is fresher than the last annual report (often 6-15 months stale).
+        try:
+            q_cashflow = ticker.quarterly_cashflow
+            q_financials = ticker.quarterly_financials
+        except Exception:
+            q_cashflow = q_financials = None
 
         current_price = info.get('currentPrice', info.get('previousClose', 0))
         shares = info.get('sharesOutstanding', 0)
         if shares == 0 or current_price == 0:
             return None
+
+        # ----- Raw-input sanity check -----
+        # yfinance occasionally returns a stale/garbage share count. If it
+        # disagrees badly with marketCap/price, prefer the implied share count
+        # so every per-share figure downstream isn't silently off.
+        input_warnings = []
+        mkt_cap = safe_scalar(info.get('marketCap'), 0.0)
+        if mkt_cap > 0 and current_price > 0:
+            implied_shares = mkt_cap / current_price
+            if shares > 0 and (shares / implied_shares > 1.5 or shares / implied_shares < 0.67):
+                input_warnings.append(
+                    f"shares {shares:,.0f} vs marketCap-implied {implied_shares:,.0f}; using implied")
+                shares = implied_shares
 
         # ----- Fundamental data -----
         # Normalize FCF over several years so a single capex spike doesn't wreck
@@ -913,23 +1211,28 @@ def analyze_ticker(ticker_symbol: str, use_cache: bool = True, base_mode: str = 
         growth_cap = cfg.get('max_stage1_growth', 0.20)
         g_start = max(cfg['min_growth'], min(growth_cap, g_start))
         rf = get_risk_free_rate()
-        erp = cfg.get('equity_risk_premium', get_market_risk_premium())
+        # Forward-looking implied ERP (falls back to the historical average).
+        erp = get_market_risk_premium()
         beta = max(0.4, info.get('beta', 1.0) or 1.0)
         crp = country_risk_premium(info.get('country'))
-        discount = cost_of_equity(beta, rf, erp, crp)
+        sector = info.get('sector', 'Technology')
+        discount = cost_of_equity(beta, rf, erp, crp, sector=sector, market_cap=mkt_cap)
         g_term = get_longrun_growth()
         if g_term >= discount:
             g_term = discount - 0.02
+        # Terminal ROE drives the terminal reinvestment drag (g_term/ROE). Use
+        # the company's own ROE when sane, else a sector-neutral default.
+        company_roe = safe_scalar(info.get('returnOnEquity'), 0.0)
+        terminal_roe = company_roe if 0.05 <= company_roe <= 0.50 else TERMINAL_ROE_DEFAULT
 
         # ----- Resolve the base cash-flow mode (sector-aware) -----
         # Banks/insurers don't have a meaningful "operating cash flow" (it's
         # dominated by loan/deposit flows), so unless the user explicitly chose
-        # a base, financials value off net income instead of the OCF default.
-        sector = info.get('sector', 'Technology')
+        # a base, financials value off net income instead of the cash-flow default.
         is_bank = sector == 'Financial Services'
         if not explicit_base:
-            base_mode = load_config().get('default_base', 'ocf')
-            if is_bank and base_mode == 'ocf':
+            base_mode = load_config().get('default_base', 'fcf')
+            if is_bank and base_mode != 'ni':
                 base_mode = 'ni'
 
         # ----- Currency normalization -----
@@ -942,15 +1245,26 @@ def analyze_ticker(ticker_symbol: str, use_cache: bool = True, base_mode: str = 
         fx_applied = bool(fin_ccy and px_ccy and fin_ccy != px_ccy)
 
         # ----- 2-stage FCFE valuations (base, bear, bull) -----
-        base_fcfe = normalized_cash_earnings_ps(cashflow, financials, shares, mode=base_mode)
-        # Net cash per share (cash - debt), a non-operating asset the FCFE stream
-        # doesn't capture. Skipped for banks, where debt/deposits are operational.
+        base_fcfe = normalized_cash_earnings_ps(
+            cashflow, financials, shares, mode=base_mode,
+            q_cashflow=q_cashflow, q_financials=q_financials,
+            deduct_sbc=cfg.get('deduct_sbc', True), use_ttm=cfg.get('use_ttm', True))
+        # Equity bridge: net cash (cash - debt) is a non-operating asset the FCFE
+        # stream doesn't capture, but minority interest and preferred equity are
+        # claims that rank ahead of common holders and must be subtracted, else
+        # holdcos/part-owned subsidiaries are overstated. Skipped for banks,
+        # where debt/deposits are operational.
         net_cash_ps = 0.0
         if cfg.get('add_net_cash', True) and not is_bank:
             total_cash = safe_scalar(info.get('totalCash'), 0.0)
             total_debt = safe_scalar(info.get('totalDebt'), 0.0)
+            minority = find_row(balancesheet, ['Minority Interest',
+                                               'Minority Interest Non Redeemable'], 0.0)
+            preferred = find_row(balancesheet, ['Preferred Stock',
+                                                'Preferred Securities Outstanding',
+                                                'Preferred Stock Equity'], 0.0)
             if shares:
-                net_cash_ps = (total_cash - total_debt) / shares
+                net_cash_ps = (total_cash - total_debt - minority - preferred) / shares
 
         pre_profit = base_fcfe <= 0
         nc_px = convert_currency(net_cash_ps, fin_ccy, px_ccy)
@@ -1000,7 +1314,7 @@ def analyze_ticker(ticker_symbol: str, use_cache: bool = True, base_mode: str = 
         else:
             method = "fcfe"
             def _val(g, r):
-                pv, tv_pv = fcfe_two_stage_parts(base_fcfe, g, r, g_term)
+                pv, tv_pv = fcfe_two_stage_parts(base_fcfe, g, r, g_term, terminal_roe=terminal_roe)
                 op = pv + tv_pv
                 op_px = convert_currency(op, fin_ccy, px_ccy)
                 return op_px + nc_px, (tv_pv / op if op > 0 else None)
@@ -1011,12 +1325,14 @@ def analyze_ticker(ticker_symbol: str, use_cache: bool = True, base_mode: str = 
             mos = ((val_base - current_price) / current_price) * 100 if current_price > 0 else 0
             # ----- Implied growth (reverse DCF) -----
             # Compare in statement currency: convert the price back, net of cash.
-            implied_g = implied_growth(max(0.0, price_fin - net_cash_ps), base_fcfe, discount, g_term)
+            implied_g = implied_growth(max(0.0, price_fin - net_cash_ps), base_fcfe, discount, g_term,
+                                       terminal_roe=terminal_roe)
 
         # ----- Monte Carlo (if enabled) -----
         mc_lower = mc_median = mc_upper = None
         if cfg['use_monte_carlo'] and not pre_profit and not use_bank:
-            percentiles, _ = monte_carlo_dcf(base_fcfe, g_start, discount, g_term, n_sims=cfg['num_simulations'])
+            percentiles, _ = monte_carlo_dcf(base_fcfe, g_start, discount, g_term,
+                                              n_sims=cfg['num_simulations'], terminal_roe=terminal_roe)
             nc_px = convert_currency(net_cash_ps, fin_ccy, px_ccy)
             mc_lower, mc_median, mc_upper = [
                 convert_currency(float(p), fin_ccy, px_ccy) + nc_px for p in percentiles
@@ -1046,12 +1362,22 @@ def analyze_ticker(ticker_symbol: str, use_cache: bool = True, base_mode: str = 
         technical = get_technicals(ticker, period="1y")
         extra = get_extra_metrics(ticker, info, financials, cashflow, balancesheet, shares, current_price)
         confidence = compute_confidence(mos if mos is not None else 0.0, analyst_counts, technical, extra)
+        # Separate the *valuation* conviction (fundamentals: MOS + quality) from
+        # the *timing* signal (technicals + analyst momentum). Mixing them — as
+        # the single confidence score does — lets a hot chart inflate conviction
+        # in an expensive stock. Both are surfaced so they can't mask each other.
+        valuation_score = compute_valuation_score(mos if mos is not None else 0.0, extra)
+        timing_score = compute_timing_score(analyst_counts, technical)
 
         # ----- Multiples cross-check + blended (headline) fair value -----
         # Reconcile the intrinsic value with a peer-multiple value and the
         # analyst target so float-inflated DCFs (MELI), data glitches (Nintendo)
-        # or fragile terminal values don't drive the headline on their own.
-        multiples_val = multiples_fair_value(info, sector, fin_ccy, px_ccy)
+        # or fragile terminal values don't drive the headline on their own. Peer
+        # multiples are fetched once and reused for both the multiples value and
+        # the percentile ranks.
+        peer_stats = get_peer_stats(ticker_symbol.upper(), sector)
+        multiples_val = multiples_fair_value(info, sector, fin_ccy, px_ccy,
+                                             peer_stats=peer_stats, shares=shares)
         data_conf, data_grade, conf_factors = data_confidence(
             info, val_base, multiples_val, t_mean, tv_pct=tv_pct,
             fx_applied=fx_applied, pre_profit=pre_profit)
@@ -1061,7 +1387,7 @@ def analyze_ticker(ticker_symbol: str, use_cache: bool = True, base_mode: str = 
         # ----- Peer percentiles -----
         pe = info.get('trailingPE', 0)
         ev_ebitda = info.get('enterpriseToEbitda', 0)
-        pe_percentile, ev_percentile = get_peer_percentiles(ticker_symbol, sector, pe, ev_ebitda)
+        pe_percentile, ev_percentile = get_peer_percentiles(peer_stats, pe, ev_ebitda)
 
         # ----- Risk Flags -----
         flags = []
@@ -1087,6 +1413,8 @@ def analyze_ticker(ticker_symbol: str, use_cache: bool = True, base_mode: str = 
             flags.append(f"⏳ {tv_pct:.0%} of value is terminal (fragile)")
         if blended_val and val_base and val_base > 0 and (val_base / blended_val > 1.5 or val_base / blended_val < 0.67):
             flags.append("⚖️ Intrinsic diverges from peers/analysts; headline is a blend")
+        for w in input_warnings:
+            flags.append(f"🧮 Input check: {w}")
 
         result = {
             "ticker": ticker_symbol.upper(),
@@ -1102,6 +1430,8 @@ def analyze_ticker(ticker_symbol: str, use_cache: bool = True, base_mode: str = 
             "conf_factors": conf_factors,
             "mos": mos,
             "confidence": confidence,
+            "valuation_score": valuation_score,
+            "timing_score": timing_score,
             "growth_used": g_start,
             "wacc_used": discount,
             "discount_rate": discount,
@@ -1174,6 +1504,13 @@ def render_dashboard(res):
     else:
         val_table.add_row("Upside vs Price", "[dim]n/a (pre-profit)[/dim]")
     val_table.add_row("Confidence", f"{safe_scalar(res['confidence']):.0f}/100")
+    if res.get('valuation_score') is not None:
+        vs = safe_scalar(res['valuation_score'])
+        vs_c = "green" if vs >= 60 else "yellow" if vs >= 40 else "red"
+        val_table.add_row("Valuation Score", f"[{vs_c}]{vs:.0f}/100[/{vs_c}] [dim](fundamentals)[/dim]")
+    if res.get('timing_score') is not None:
+        ts = safe_scalar(res['timing_score'])
+        val_table.add_row("Timing Score", f"{ts:.0f}/100 [dim](analyst+technical)[/dim]")
 
     # Analyst & Market
     anal_table = Table(title="📊 Analyst & Market", box=None)
@@ -1524,6 +1861,114 @@ def run_validate(tickers, no_cache=True):
                   f"({'all clear' if n_ok == n_total else 'see OUTLIER/FV<=0 rows'}).")
     return n_ok == n_total
 
+# ---------- BACKTEST HARNESS ----------
+def _spearman(xs, ys):
+    """Spearman rank correlation (no scipy dependency). Returns None if <3 pts."""
+    n = len(xs)
+    if n < 3:
+        return None
+    def ranks(v):
+        order = sorted(range(n), key=lambda i: v[i])
+        r = [0.0] * n
+        for rank, idx in enumerate(order):
+            r[idx] = rank
+        return r
+    rx, ry = ranks(xs), ranks(ys)
+    mx, my = sum(rx) / n, sum(ry) / n
+    cov = sum((rx[i] - mx) * (ry[i] - my) for i in range(n))
+    vx = math.sqrt(sum((rx[i] - mx) ** 2 for i in range(n)))
+    vy = math.sqrt(sum((ry[i] - my) ** 2 for i in range(n)))
+    if vx == 0 or vy == 0:
+        return None
+    return cov / (vx * vy)
+
+def run_backtest(tickers, months=12, no_cache=True):
+    """Does our 'undervalued' signal actually predict higher forward returns?
+
+    For each name we take today's fair value as a (mean-reverting) anchor,
+    measure the margin of safety it implied `months` ago — MOS = (FV − price_then)
+    / price_then — and the *realized* return from then to now. We then rank-
+    correlate the two and compare a 'cheap' bucket (MOS > +20%) against an
+    'expensive' bucket (MOS < −20%). A positive correlation / cheap-minus-
+    expensive spread is the first real, non-circular evidence the model ranks
+    opportunities correctly.
+
+    ⚠️ Caveat: yfinance only exposes *current* fundamentals, so the fair value
+    carries some look-ahead. This measures price→FV *convergence*, not a true
+    point-in-time forecast — but it's a far better accuracy gauge than the
+    self-referential sanity harness. Treat it as directional."""
+    table = Table(title=f"📈 Valuation Backtest • {months}-month convergence")
+    table.add_column("Ticker", style="cyan")
+    table.add_column("Price then", justify="right")
+    table.add_column("Price now", justify="right")
+    table.add_column("Fair Value", justify="right")
+    table.add_column("MOS then", justify="right")
+    table.add_column("Realized", justify="right")
+    table.add_column("Hit", justify="center")
+
+    mos_list, ret_list = [], []
+    cheap_rets, exp_rets = [], []
+    hits = 0
+    scored = 0
+    with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}"),
+                  transient=True) as progress:
+        task = progress.add_task("Backtesting...", total=None)
+        for t in tickers:
+            progress.update(task, description=f"Backtesting {t.upper()}...")
+            res = analyze_ticker(t, use_cache=not no_cache)
+            if res is None:
+                table.add_row(t.upper(), "-", "-", "-", "-", "-", "-")
+                continue
+            fv = res.get("blended_value") or res["dcf"].get("base")
+            price_now = safe_scalar(res.get("price"))
+            try:
+                hist = yf.Ticker(t).history(period=f"{months + 2}mo")["Close"].dropna()
+            except Exception:
+                hist = None
+            if fv is None or fv <= 0 or hist is None or hist.empty or price_now <= 0:
+                table.add_row(t.upper(), "-", f"{price_now:.2f}", f"{fv:.2f}" if fv else "-",
+                              "-", "-", "-")
+                continue
+            price_then = safe_scalar(hist.iloc[0])
+            if price_then <= 0:
+                continue
+            mos_then = (fv - price_then) / price_then * 100
+            realized = (price_now - price_then) / price_then * 100
+            mos_list.append(mos_then)
+            ret_list.append(realized)
+            scored += 1
+            # "Hit" = the sign of the call matched the realized direction.
+            hit = (mos_then > 0 and realized > 0) or (mos_then < 0 and realized < 0)
+            hits += 1 if hit else 0
+            if mos_then > 20:
+                cheap_rets.append(realized)
+            elif mos_then < -20:
+                exp_rets.append(realized)
+            table.add_row(
+                res["ticker"], f"{price_then:.2f}", f"{price_now:.2f}", f"{fv:.2f}",
+                f"{mos_then:+.0f}%", f"{realized:+.0f}%",
+                "[green]✓[/green]" if hit else "[red]✗[/red]",
+            )
+    console.print(table)
+
+    rho = _spearman(mos_list, ret_list)
+    console.print()
+    if rho is not None:
+        col = "green" if rho > 0.2 else "yellow" if rho > 0 else "red"
+        console.print(f"[bold]Rank correlation (MOS → realized return):[/bold] "
+                      f"[{col}]{rho:+.2f}[/{col}]  [dim](higher is better)[/dim]")
+    if scored:
+        console.print(f"[bold]Directional hit rate:[/bold] {hits}/{scored} ({hits/scored:.0%})")
+    if cheap_rets and exp_rets:
+        spread = float(np.mean(cheap_rets) - np.mean(exp_rets))
+        col = "green" if spread > 0 else "red"
+        console.print(f"[bold]Cheap − Expensive avg return:[/bold] "
+                      f"[{col}]{spread:+.0f}%[/{col}]  "
+                      f"[dim](cheap {np.mean(cheap_rets):+.0f}% vs expensive {np.mean(exp_rets):+.0f}%)[/dim]")
+    console.print("[dim]⚠️ Uses current fundamentals (some look-ahead); measures convergence, "
+                  "not a true point-in-time forecast.[/dim]")
+    return rho
+
 # ---------- CLI COMMANDS ----------
 @app.callback(invoke_without_command=True)
 def main(ctx: typer.Context):
@@ -1540,7 +1985,7 @@ def single(
     export: str = typer.Option(None, "--export", "-e", help="Export format: json, csv, excel, pdf"),
     monte_carlo: bool = typer.Option(False, "--monte-carlo", "-m", help="Run Monte Carlo simulation"),
     no_cache: bool = typer.Option(False, "--no-cache", help="Ignore cached results and refetch"),
-    base: str = typer.Option(None, "--base", "-b", help="FCFE base cash flow: auto, ni, fcf, or ocf. Defaults to config 'default_base' (ocf)."),
+    base: str = typer.Option(None, "--base", "-b", help="FCFE base cash flow: auto, ni, fcf, or ocf. Defaults to config 'default_base' (fcf)."),
 ):
     """Full valuation dashboard for a single ticker."""
     if base is not None and base not in ('auto', 'ni', 'fcf', 'ocf'):
@@ -1568,6 +2013,20 @@ def validate(
     ok = run_validate(basket, no_cache=no_cache)
     if not ok:
         raise typer.Exit(code=1)
+
+@app.command()
+def backtest(
+    tickers: list[str] = typer.Argument(None, help="Tickers to backtest (default: built-in archetype basket)"),
+    months: int = typer.Option(12, "--months", "-m", help="Look-back horizon in months"),
+    no_cache: bool = typer.Option(True, "--no-cache/--cache", help="Refetch instead of using cache"),
+):
+    """Backtest: does the margin-of-safety signal predict realized returns?
+
+    Ranks each name's implied MOS `months` ago against its realized return to
+    now (price→fair-value convergence) and reports the rank correlation,
+    directional hit rate, and cheap-minus-expensive spread."""
+    basket = [t.upper() for t in tickers] if tickers else VALIDATION_BASKET
+    run_backtest(basket, months=months, no_cache=no_cache)
 
 @app.command()
 def add(ticker: str = typer.Argument(..., help="Ticker to add to the watchlist")):
